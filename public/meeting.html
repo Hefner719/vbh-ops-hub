@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- build:shell-v1 · meeting-v14 -->
+<!-- build:shell-v1 · meeting-v15 -->
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
@@ -1279,7 +1279,7 @@ const DRAFT_KEY   = 'vbh_meeting_draft';
 const EDITOR_KEY  = 'vbh_editor_name';
 const UPLOAD_FLAG = 'vbh_meetings_uploaded_v1';
 const STATE_VERSION = 3;
-const BUILD = 'meeting-v14';
+const BUILD = 'meeting-v15';
 
 /* ─────────────────────────────────────────────────────────────────────
    ③ SMALL UTILITIES
@@ -2985,6 +2985,10 @@ function ensureActiveProjectCards() {
 /* ── Buildertrend activity ── */
 const BT_WINDOW_DAYS = 21;            // covers a skipped week with margin
 const BT_STALE_FRIDAYS = 2;           // more than this many Fridays with no client update → flag it
+/* Buildertrend re-sends an approval reminder every day a bill sits unapproved,
+   so a reminder older than this means the bill was dealt with. Without it the
+   card shows an approval queue that was cleared weeks ago. */
+const BT_APPROVAL_STALE_DAYS = 3;
 
 /* Fridays strictly after `since`, up to and including today. Counting Fridays
    rather than days is deliberate: the client update is a Friday job, so "two
@@ -3026,14 +3030,13 @@ async function loadBuildertrendActivity() {
     /* Emails imported from an Outlook CSV carry no timestamp (occurred_at is
        null), so a plain date filter would hide them. Fetch them separately and
        list them after the dated items. Live (Graph) ingest always has a date. */
-    const [recent, undated, latest, owing, cadence, logs] = await Promise.all([
+    const [recent, undated, latest, cadence, logs] = await Promise.all([
       nums.length ? trackerSB.from('v_bt_events').select(cols).in('job_number', nums).gte('occurred_at', since).order('occurred_at', { ascending: false }).limit(2000) : { data: [] },
       nums.length ? trackerSB.from('v_bt_events').select(cols).in('job_number', nums).is('occurred_at', null).neq('event_type', 'client_update').order('id', { ascending: false }) : { data: [] },
       nums.length ? trackerSB.from('v_bt_events').select(cols).in('job_number', nums).eq('event_type', 'client_update').order('occurred_at', { ascending: false }) : { data: [] },
-      /* v10: bills still owed, not every bill ever marked ready. The ready →
-         paid matching lives in v_bt_bill_status, not here — one home per
-         thing, and the page just reads the answer. */
-      nums.length ? trackerSB.from('v_bt_bills_outstanding').select('job_number,vendor,title,days_outstanding').in('job_number', nums) : { data: [] },
+      /* v15: v_bt_bills_outstanding is no longer read here. Whether a bill has
+         been paid is accounting's process; the job card only carries what is
+         waiting on someone in this meeting. The view still exists. */
       trackerSB.from('v_bt_client_update_cadence').select('job_number,job_name,last_client_update,fridays_since,cadence'),
       /* Empty until daily-log emails start arriving — the view guards itself,
          so this needs no feature flag here. */
@@ -3043,11 +3046,10 @@ async function loadBuildertrendActivity() {
     if (undated.error) throw undated.error;
     if (latest.error) throw latest.error;
     const map = new Map();
-    nums.forEach(n => map.set(n, { recent: [], latestUpdate: null, owing: [] }));
+    nums.forEach(n => map.set(n, { recent: [], latestUpdate: null }));
     (recent.data || []).forEach(e => { const b = map.get(e.job_number); if (b) b.recent.push(e); });
     (undated.data || []).forEach(e => { const b = map.get(e.job_number); if (b) b.recent.push(Object.assign({}, e, { undated: true })); });
     (latest.data || []).forEach(e => { const b = map.get(e.job_number); if (b && !b.latestUpdate) b.latestUpdate = e; });
-    if (!owing.error) (owing.data || []).forEach(r => { const b = map.get(r.job_number); if (b) b.owing.push(r); });
     btByJob = map;
     btCadence   = cadence.error   ? [] : (cadence.data || []);
     btLogs      = logs.error      ? [] : (logs.data || []);
@@ -3128,29 +3130,20 @@ function btDeadlineDate(s) {
   return d && !isNaN(d) ? d : null;
 }
 
-function btFinanceHTML(money, owing) {
-  owing = owing || [];
-  if (!money.length && !owing.length) return '';
+function btFinanceHTML(money) {
+  if (!money.length) return '';
   const paid  = money.filter(e => e.event_type === 'bill_paid');
   const liens = money.filter(e => e.event_type === 'lien_waiver_signed');
   const paidTotal = paid.reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
-  /* Overdue digests are snapshots of the same debt, so only the newest counts —
-     summing them would report the same bill several times over. */
-  const digest = money.filter(e => e.event_type === 'bills_overdue')
-                      .sort((a, b) => String(b.occurred_at||'').localeCompare(String(a.occurred_at||'')))[0];
   const invoices = money.filter(e => e.event_type === 'invoice_overdue');
 
   const alerts = [];
-  if (digest) {
-    const bills = (digest.fields && digest.fields.bills) || [];
-    const worst = bills.slice().sort((a, b) => (b.days_overdue||0) - (a.days_overdue||0))[0];
-    const nBills = bills.length || (digest.fields && digest.fields.count) || 0;
-    alerts.push(`<div class="bt-money-alert">⚠ <b>${nBills} bill${nBills === 1 ? '' : 's'} overdue</b>`
-      + (digest.amount != null ? ` — ${fmtMoney(digest.amount)}` : '')
-      + (worst && worst.title ? ` · oldest: ${escHtml(worst.title)}${worst.days_overdue ? ` (${worst.days_overdue}d)` : ''}` : '')
-      + ` <span class="bt-when">as of ${escHtml(fmtBtDate(digest.occurred_at))}</span></div>`);
-  }
+  /* v15: the overdue-bills digest is gone from the job card. Whether a bill
+     has been PAID is accounting's process and their queue, not something this
+     meeting acts on — carrying it here only produced a backlog nobody in the
+     room owned. What stays is the one thing that genuinely waits on someone
+     at this table: a bill that still needs approving. */
   invoices.forEach(e => {
     const f = e.fields || {};
     alerts.push(`<div class="bt-money-alert">⚠ <b>Invoice overdue</b> ${f.invoice_id ? escHtml(f.invoice_id) + ' · ' : ''}${fmtMoney(e.amount)}`
@@ -3160,10 +3153,15 @@ function btFinanceHTML(money, owing) {
   });
 
   /* Bills waiting on an approval. Buildertrend re-sends the same reminder
-     daily, so collapse them on the bill number or the same bill is listed
-     three times. */
+     every day a bill sits unapproved, so two things follow: collapse them on
+     the bill number or one bill is listed three times, AND treat a reminder
+     that has STOPPED arriving as a bill that has been dealt with. Without
+     that second half the card shows an approval queue that was cleared weeks
+     ago — the events are a log, not a live list. */
+  const approvalCutoff = Date.now() - BT_APPROVAL_STALE_DAYS * 86400000;
   const seenBills = new Set();
   money.filter(e => e.event_type === 'bill_approval_needed')
+       .filter(e => e.occurred_at && Date.parse(e.occurred_at) >= approvalCutoff)
        .sort((a, b) => String(b.occurred_at||'').localeCompare(String(a.occurred_at||'')))
        .forEach(e => {
     const f = e.fields || {};
@@ -3208,24 +3206,18 @@ function btFinanceHTML(money, owing) {
       : `<div class="bt-money-alert" style="background:none;border:none;padding-left:0"><span class="bt-tag">Invoice</span>${bits}</div>`);
   });
 
-  /* Bills still owed. This used to read "N ready for payment", counting every
-     bill_ready email ever seen — two thirds of which had already been paid.
-     v_bt_bills_outstanding matches each ready bill to its payment, so this is
-     now only what is actually owed. Anything sitting a fortnight gets named. */
-  const stuck = owing.filter(r => (r.days_outstanding || 0) >= 14)
-                     .sort((a, b) => (b.days_outstanding||0) - (a.days_outstanding||0));
-  if (stuck.length) {
-    const worst = stuck[0];
-    alerts.push(`<div class="bt-money-alert">⚠ <b>${stuck.length} bill${stuck.length === 1 ? '' : 's'} unpaid 2+ weeks</b>`
-      + (worst.vendor ? ` · oldest: ${escHtml(worst.vendor)}` : '')
-      + (worst.days_outstanding ? ` (${worst.days_outstanding}d)` : '')
-      + `</div>`);
-  }
-
+  /* v15: the unpaid-2-weeks alert and the outstanding count are gone with the
+     overdue digest, for the same reason — paying bills is accounting's
+     process. v_bt_bill_status still tracks the whole ready → paid lifecycle
+     for anyone who wants it; it just no longer lands on a job card. */
   const routine = [];
-  if (owing.length) routine.push(`${owing.length} bill${owing.length === 1 ? '' : 's'} outstanding`);
   if (paid.length)  routine.push(`${paid.length} paid${paidTotal ? ' · ' + fmtMoney(paidTotal) : ''}`);
   if (liens.length) routine.push(`${liens.length} lien waiver${liens.length === 1 ? '' : 's'} signed`);
+
+  /* With the accounting lines gone, a job whose only money events are bills
+     ready for payment now has nothing to say here — return nothing rather than
+     an empty bordered box. */
+  if (!alerts.length && !routine.length) return '';
 
   return `<div class="bt-money">${alerts.join('')}` +
          (routine.length ? `<div class="bt-money-routine"><span class="bt-tag">AP</span>${escHtml(routine.join(' · '))}</div>` : '') +
@@ -3308,7 +3300,7 @@ function btStripHTML(j) {
       ${updHTML}
       ${btDailyLogHTML(num)}
       ${feed.length ? `<div class="bt-feed">${feed.map(btEventLine).join('')}</div>` : ''}
-      ${btFinanceHTML(money, (b && b.owing) || [])}
+      ${btFinanceHTML(money)}
     </div>`;
 }
 
